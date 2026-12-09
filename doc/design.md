@@ -11,17 +11,34 @@ Reasons:
 - Typed, stable Zig field names without a translate-c dependency.
 - Layout drift fails loudly: `src/abi_check.c` exports sizes and offsets from the C
   compiler, and `src/tests.zig` compares them to every Zig field.
+- The public constants are exported from C and compared in the ABI test. Offsets
+  alone cannot pin the shape of an array field: `feedback_history` is
+  `[channels_per_bank][feedback_depth]`, and a transposed mirror would have the same
+  size and the same offsets.
 
 Trade-off: on each upstream struct change, update the Zig fields and the C offset
 tables together. The ABI test is the gate.
 
 ## Upstream C is a versioned dependency, not a vendored copy
 
-`build.zig.zon` pins `opal_c` to the opal release tarball (`v3.0.0`). `build.zig`
+`build.zig.zon` pins `opal_c` to the opal release tarball (`v4.0.0`). `build.zig`
 compiles `src/opal.c` from that package into the `opal` module.
 
 Updating means: new URL and hash, `zig build test`, fix mirrors if the ABI test fails,
 then bump this package version to match.
+
+The hash comes from the build itself. Delete the `.hash` line and `zig build` stops
+with the expected value. These two shortcuts go wrong:
+
+- A new URL with the old hash still builds the old release. Zig resolves packages by
+  hash and uses the copy already in `zig-pkg/`. The new URL is unused. The version
+  test reports this when `version_major`, `version_minor`, and `version_patch` name
+  the new release.
+- With Zig 0.17.1 on Windows (other platforms untested), `zig fetch <url>` prints
+  the correct hash. The cached archive keeps the tarball's top-level
+  `opal-<version>/` directory. The next build unpacks that archive, hashes the extra
+  directory, and reports a mismatch. Delete that archive from the global cache's
+  `p/` directory. A later fetch done by the build itself stores the right layout.
 
 ## Package name is `opal`, repository is `opal-zig`
 
@@ -60,7 +77,7 @@ Zig shape:
 var chip = opal.Opal.init(44100);
 ```
 
-`create` and `destroy` remain as heap helpers because the instance is about 66 KiB,
+`create` and `destroy` remain as heap helpers because the instance is about 18 KiB,
 which is worth keeping off the stack in deeply nested or threaded code.
 
 ## Cross references are index fields with sentinel constants
@@ -95,7 +112,7 @@ chip that C had filled in.
 | :------- | :----- |
 | Naming   | `writeReg`, `writeRegBuffered`, `readStatus`, and so on map one to one to the `opal*` functions. |
 | `init`   | Returns the instance by value, the conventional Zig constructor shape. |
-| `create` / `destroy` | Heap helpers that keep the ~66 KiB instance off the stack. |
+| `create` / `destroy` | Heap helpers that keep the ~18 KiB instance off the stack. |
 | `render` | Fills an interleaved stereo `[]i16` via `opalSample`. Not in C, convenience only. |
 | Raw externs | The `opal*` functions remain `pub` for callers that want the C surface directly. |
 

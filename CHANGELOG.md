@@ -4,6 +4,68 @@ All notable changes to this binding are documented here. The version is the boun
 release plus a packaging revision, so `1.0.2-1` is the first release binding opal
 `1.0.2`.
 
+## [4.0.0-1] - 2026-12-08
+
+### Changed
+
+- Requires Zig 0.17.1.
+- Binds opal 4.0.0. The core now follows the real YMF262 where 3.0.0 followed
+  Nuked-OPL3 1.8, so rendered output is not bit-identical to 3.0.0. The eight
+  functions keep their names and signatures. The struct layout changes, so a save
+  state copied from a 3.0.0-1 instance does not load.
+- Changing NEW (register 105h bit 0) leaves earlier writes as they are, except the
+  last operator or channel register. Any write below 20h stores that register again,
+  so a 105h write applies its waveform or speaker bits under the new mode.
+- While 104h pairs two channels, the second takes key-on from the first. Its own B0h
+  key-on bit, written in the meantime, returns when the pair is split. Each operator
+  of a four-operator voice goes through its own channel's speaker bits and pan, so
+  `pan` on either channel moves that channel's two operators. The second channel's
+  `out_source` lists every operator the pair hears. The first channel's `out_source`
+  lists no operators.
+- A9h, B9h, and C9h write channel 7. AAh, BAh, and CAh write channel 8. CCh, CDh,
+  and CEh, from either register array, write the feedback of channels 3, 4, and 5.
+  They also write a second copy of the connection bit. While the first channel's
+  connection bit is clear, a four-operator pair reads that copy. If the copy is
+  clear and the second channel's own bit is set, the pair uses a fifth routing:
+  operators 1, 2, and 3 run in a chain, and operators 3 and 4 are both heard.
+- The left output is now the delayed one. It is summed after operator slot 32 and the
+  right after slot 14, so operators in slots 0-14 and 33-35 reach the left one sample
+  after the right.
+- `writeRegBuffered` with a full queue applies only the oldest write, and the rest
+  keep their spacing. It used to apply every pending write at once, which could
+  cancel a queued key-off against the key-on behind it.
+- Struct mirrors follow the new layout. `Channel.key_on` replaces
+  `latched_key_scale_number` and holds the channel's B0h key-on bit.
+  `Opal.pending_left` replaces `pending_right`, because the delayed sum is now the
+  left one. `Opal.next_due` replaces `last_due`.
+- An instance is about 18 KiB, down from 66 KiB. Most of the difference is the due
+  time that every queue entry used to carry.
+- Doc comments follow the header's new notes. The first `sample` after `init` or
+  `setSampleRate` does not clock the chip. Writes made before that call share the
+  first generated sample. The output trails the chip by two samples.
+
+### Added
+
+- `Channel.pair_connection`, the second copy of the connection bit.
+- `Opal.latched_register` and `Opal.latched_value`, the last operator or channel
+  register written.
+- `Opal.feedback_history`, the feedback memory that replaces `Operator.prev_out`. As
+  on the chip, the channels at the same position in the two banks share a row.
+- `channels_per_bank` and `feedback_depth`, matching `OPAL_CHANNELS_PER_BANK` and
+  `OPAL_FEEDBACK_DEPTH`. They size `feedback_history`.
+- A test that compares every public constant, sentinel, and enum value with
+  `opal.h`. A transposed `feedback_history` keeps its size and offsets, so the
+  layout test still passes.
+- Tests for the 4.0.0 behavior: a NEW change storing only the latched register again,
+  key-on in a four-operator pair, the second register addresses, routing by the
+  connection copy, a full write queue, and the left output delay.
+
+### Removed
+
+- `QueuedWrite.due`. Queued writes no longer carry a due time, and `Opal.next_due`
+  spaces them.
+- `Operator.prev_out`. Feedback comes from `Opal.feedback_history`.
+
 ## [3.0.0-1] - 2026-10-24
 
 ### Changed

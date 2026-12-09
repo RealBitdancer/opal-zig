@@ -13,6 +13,7 @@ fn fieldCount(comptime T: type) comptime_int {
 extern const opal_abi_sizes: [4]usize;
 extern const opal_abi_counts: [4]usize;
 extern const opal_abi_version: [4]c_int;
+extern const opal_abi_constants: [19]c_int;
 extern const opal_abi_queued_write_offsets: [fieldCount(opal.QueuedWrite)]usize;
 extern const opal_abi_operator_offsets: [fieldCount(opal.Operator)]usize;
 extern const opal_abi_channel_offsets: [fieldCount(opal.Channel)]usize;
@@ -39,10 +40,35 @@ test "version macros match the C header" {
     try testing.expectEqual(opal_abi_version[1], opal.version_minor);
     try testing.expectEqual(opal_abi_version[2], opal.version_patch);
     try testing.expectEqual(opal_abi_version[3], opal.version);
-    try testing.expectEqual(3, opal.version_major);
+    try testing.expectEqual(4, opal.version_major);
     try testing.expectEqual(0, opal.version_minor);
     try testing.expectEqual(0, opal.version_patch);
-    try testing.expectEqual(30000, opal.version);
+    try testing.expectEqual(40000, opal.version);
+}
+
+test "constants match the C header" {
+    const binding = [_]c_int{
+        opal.opl3_sample_rate,
+        opal.channel_count,
+        opal.channels_per_bank,
+        opal.operator_count,
+        opal.feedback_depth,
+        opal.write_buf_size,
+        opal.write_buf_delay,
+        opal.op_none,
+        opal.mod_own_fb,
+        opal.ch_none,
+        @backingInt(opal.EnvelopeStage.off),
+        @backingInt(opal.EnvelopeStage.attack),
+        @backingInt(opal.EnvelopeStage.decay),
+        @backingInt(opal.EnvelopeStage.sustain),
+        @backingInt(opal.EnvelopeStage.release),
+        @backingInt(opal.ChannelType.two_op),
+        @backingInt(opal.ChannelType.four_op),
+        @backingInt(opal.ChannelType.four_op2),
+        @backingInt(opal.ChannelType.drum),
+    };
+    try testing.expectEqualSlices(c_int, &opal_abi_constants, &binding);
 }
 
 const RegWrite = struct { reg: u16, val: u8 };
@@ -225,11 +251,7 @@ test "C0 speaker bits apply at write time" {
     try testing.expectEqual(3, chip.chan[0].output_enable);
 
     chip.writeReg(0x105, 0x01);
-    try testing.expectEqual(3, chip.chan[0].output_enable);
     chip.writeReg(0xC0, 0x10);
-    try testing.expectEqual(1, chip.chan[0].output_enable);
-
-    chip.writeReg(0x105, 0x00);
     try testing.expectEqual(1, chip.chan[0].output_enable);
 }
 
@@ -240,12 +262,94 @@ test "waveforms above 3 are stored only while NEW is set" {
     try testing.expectEqual(3, chip.op[0].waveform);
 
     chip.writeReg(0x105, 0x01);
-    try testing.expectEqual(3, chip.op[0].waveform);
     chip.writeReg(0xE0, 0x07);
     try testing.expectEqual(7, chip.op[0].waveform);
+}
 
-    chip.writeReg(0x105, 0x00);
+test "changing NEW stores only the latched register again" {
+    var chip = opal.Opal.init(opal.opl3_sample_rate);
+    chip.writeReg(0xC0, 0x10);
+    chip.writeReg(0xE0, 0x07);
+    try testing.expectEqual(0xE0, chip.latched_register);
+    try testing.expectEqual(0x07, chip.latched_value);
+    try testing.expectEqual(3, chip.chan[0].output_enable);
+    try testing.expectEqual(3, chip.op[0].waveform);
+
+    chip.writeReg(0x105, 0x01);
+    try testing.expectEqual(3, chip.chan[0].output_enable);
     try testing.expectEqual(7, chip.op[0].waveform);
+
+    chip.writeReg(0xC0, 0x10);
+    try testing.expectEqual(1, chip.chan[0].output_enable);
+    chip.writeReg(0x105, 0x00);
+    try testing.expectEqual(3, chip.chan[0].output_enable);
+    try testing.expectEqual(7, chip.op[0].waveform);
+}
+
+test "a paired second channel takes key-on from the first" {
+    var chip = opal.Opal.init(opal.opl3_sample_rate);
+    chip.writeReg(0x105, 0x01);
+    chip.writeReg(0x104, 0x01);
+
+    chip.writeReg(0xB3, 0x20);
+    try testing.expectEqual(1, chip.chan[3].key_on);
+    try testing.expectEqual(0, chip.op[opal.carrierSlot(3)].key);
+
+    chip.writeReg(0xB0, 0x20);
+    try testing.expectEqual(1, chip.op[opal.carrierSlot(0)].key);
+    try testing.expectEqual(1, chip.op[opal.modulatorSlot(3)].key);
+    try testing.expectEqual(1, chip.op[opal.carrierSlot(3)].key);
+
+    chip.writeReg(0xB0, 0x00);
+    try testing.expectEqual(0, chip.op[opal.carrierSlot(3)].key);
+
+    chip.writeReg(0x104, 0x00);
+    try testing.expectEqual(1, chip.op[opal.modulatorSlot(3)].key);
+    try testing.expectEqual(1, chip.op[opal.carrierSlot(3)].key);
+}
+
+test "channel registers answer at their second addresses" {
+    var chip = opal.Opal.init(opal.opl3_sample_rate);
+    chip.writeReg(0x105, 0x01);
+
+    chip.writeReg(0xA9, 0x44);
+    chip.writeReg(0xBA, 0x2E);
+    chip.writeReg(0xC9, 0x31);
+    try testing.expectEqual(0x44, chip.chan[7].f_number);
+    try testing.expectEqual(0x200, chip.chan[8].f_number);
+    try testing.expectEqual(3, chip.chan[8].block);
+    try testing.expectEqual(1, chip.chan[8].key_on);
+    try testing.expectEqual(1, chip.chan[7].connection);
+
+    chip.writeReg(0xCC, 0x0B);
+    try testing.expectEqual(5, chip.chan[3].feedback);
+    try testing.expectEqual(1, chip.chan[3].pair_connection);
+    try testing.expectEqual(0, chip.chan[3].connection);
+
+    chip.writeReg(0x1CD, 0x03);
+    try testing.expectEqual(1, chip.chan[4].feedback);
+    try testing.expectEqual(1, chip.chan[4].pair_connection);
+    try testing.expectEqual(0, chip.chan[13].pair_connection);
+}
+
+test "a four-operator pair routes by the connection copy" {
+    var chip = opal.Opal.init(opal.opl3_sample_rate);
+    chip.writeReg(0x105, 0x01);
+    chip.writeReg(0x104, 0x01);
+    chip.writeReg(0xC0, 0x30);
+    chip.writeReg(0xC3, 0x31);
+    try testing.expectEqual(1, chip.chan[3].pair_connection);
+    try testing.expectEqual([4]u8{ 3, 9, opal.op_none, opal.op_none }, chip.chan[3].out_source);
+    try testing.expectEqual([4]u8{ opal.op_none, opal.op_none, opal.op_none, opal.op_none }, chip.chan[0].out_source);
+    try testing.expectEqual(opal.op_none, chip.op[6].mod_source);
+    try testing.expectEqual(6, chip.op[9].mod_source);
+
+    chip.writeReg(0xCC, 0x00);
+    try testing.expectEqual(1, chip.chan[3].connection);
+    try testing.expectEqual(0, chip.chan[3].pair_connection);
+    try testing.expectEqual([4]u8{ 6, 9, opal.op_none, opal.op_none }, chip.chan[3].out_source);
+    try testing.expectEqual(3, chip.op[6].mod_source);
+    try testing.expectEqual(opal.op_none, chip.op[9].mod_source);
 }
 
 test "a masked timer sets nothing and a mask clears a raised flag" {
@@ -313,6 +417,24 @@ test "buffered writes match immediate writes after flush" {
     immediate.render(&immediate_frames);
     buffered.render(&buffered_frames);
     try testing.expectEqualSlices(i16, &immediate_frames, &buffered_frames);
+}
+
+test "a full write queue applies only the oldest write" {
+    const chip = try opal.Opal.create(testing.allocator, opal.opl3_sample_rate);
+    defer chip.destroy(testing.allocator);
+
+    chip.writeRegBuffered(0x20, 0x01);
+    chip.writeRegBuffered(0x21, 0x02);
+    for (2..opal.write_buf_size - 1) |_| chip.writeRegBuffered(0x22, 0x03);
+    try testing.expectEqual(opal.write_buf_size - 1, chip.queue_count);
+    try testing.expectEqual(0, chip.op[0].multiple);
+
+    chip.writeRegBuffered(0x22, 0x03);
+    try testing.expectEqual(opal.write_buf_size - 1, chip.queue_count);
+    try testing.expectEqual(1, chip.op[0].multiple);
+    try testing.expectEqual(0, chip.op[1].multiple);
+    try testing.expectEqual(0, chip.op[2].multiple);
+    try testing.expectEqual(chip.chip_samples + opal.write_buf_delay, chip.next_due);
 }
 
 test "setSampleRate keeps queued writes" {
@@ -384,6 +506,29 @@ test "pan moves output between stereo channels" {
     chip.render(&frames);
     const hard_right = channelEnergy(&frames);
     try testing.expect(hard_right.right > hard_right.left * 4);
+}
+
+test "slots 0 to 14 reach the left output one sample after the right" {
+    const bank0 = try opal.Opal.create(testing.allocator, opal.opl3_sample_rate);
+    defer bank0.destroy(testing.allocator);
+    const bank1 = try opal.Opal.create(testing.allocator, opal.opl3_sample_rate);
+    defer bank1.destroy(testing.allocator);
+
+    for (test_voice) |w| bank0.writeReg(w.reg, w.val);
+    for (test_voice) |w| bank1.writeReg(w.reg | 0x100, w.val);
+
+    var bank0_frames: [4096]i16 = undefined;
+    var bank1_frames: [4096]i16 = undefined;
+    bank0.render(&bank0_frames);
+    bank1.render(&bank1_frames);
+    try testing.expect(peakOf(&bank0_frames) > 1000);
+    try testing.expect(peakOf(&bank1_frames) > 1000);
+
+    var i: usize = 2;
+    while (i < bank0_frames.len) : (i += 2) {
+        try testing.expectEqual(bank0_frames[i - 1], bank0_frames[i]);
+        try testing.expectEqual(bank1_frames[i + 1], bank1_frames[i]);
+    }
 }
 
 test "pan clamps levels above 127" {

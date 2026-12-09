@@ -10,14 +10,16 @@
 
 const std = @import("std");
 
-pub const version_major = 3;
+pub const version_major = 4;
 pub const version_minor = 0;
 pub const version_patch = 0;
 pub const version = version_major * 10000 + version_minor * 100 + version_patch;
 
 pub const opl3_sample_rate = 49716;
 pub const channel_count = 18;
+pub const channels_per_bank = 9;
 pub const operator_count = 36;
+pub const feedback_depth = 4;
 pub const write_buf_size = 4096;
 pub const write_buf_delay = 2;
 
@@ -61,7 +63,6 @@ pub const StereoSample = struct {
 };
 
 pub const QueuedWrite = extern struct {
-    due: u64,
     reg_num: u16,
     value: u8,
 };
@@ -82,7 +83,6 @@ pub const Operator = extern struct {
     /// mod_own_fb for the operator's own feedback, or op_none for none.
     mod_source: u8,
     out: i16,
-    prev_out: i16,
     phase: u32,
     envelope: u16,
     tremolo: u8,
@@ -104,8 +104,11 @@ pub const Operator = extern struct {
 /// pair_index is the physical 4-op partner (0+3, 1+4, 2+5, and the same on
 /// bank 1). Init pre-wires those pairs. Channels that cannot pair (6-8,
 /// 15-17) use ch_none. Whether 4-op is active is chan_type, not pair_index.
-/// out_source lists up to four operator indices whose out values sum into
-/// the channel output, describing the active FM algorithm routing.
+/// out_source holds up to four operator indices that this channel hears. An
+/// active 4-op pair stores that whole list on the second channel. Each
+/// operator is mixed through its own channel's speaker bits and pan.
+/// pair_connection holds the second copy of the connection bit, written
+/// through CCh-CEh, which a 4-op pair reads.
 pub const Channel = extern struct {
     op_slot: [4]u8,
     /// Physical 4-op partner. Pre-wired on capable channels even while
@@ -117,9 +120,10 @@ pub const Channel = extern struct {
     right_pan: u16,
     f_number: u16,
     block: u8,
-    latched_key_scale_number: u8,
+    key_on: u8,
     feedback: u8,
     connection: u8,
+    pair_connection: u8,
     /// Bit 0 is the left speaker, bit 1 the right. Init sets both.
     output_enable: u8,
     algorithm: u8,
@@ -165,13 +169,16 @@ pub const Opal = extern struct {
     composite_sine: u8,
     tremolo_position: u8,
     tremolo_level: u8,
+    latched_value: u8,
+    latched_register: u16,
     sample_counter: u16,
     hi_hat_phase: u16,
     cymbal_phase: u16,
+    feedback_history: [channels_per_bank][feedback_depth]i16,
     noise: u32,
-    pending_right: i32,
+    pending_left: i32,
     chip_samples: u64,
-    last_due: u64,
+    next_due: u64,
     queue_head: u16,
     queue_count: u16,
     queue: [write_buf_size]QueuedWrite,
@@ -186,7 +193,7 @@ pub const Opal = extern struct {
     }
 
     /// Allocate and initialize an instance, keeping the sizable struct
-    /// (about 66 KiB) off the stack.
+    /// (about 18 KiB) off the stack.
     pub fn create(allocator: std.mem.Allocator, sample_rate_hz: i32) !*Opal {
         const self = try allocator.create(Opal);
         opalInit(self, @intCast(sample_rate_hz));
@@ -199,12 +206,14 @@ pub const Opal = extern struct {
 
     /// Change the output sample rate. The write queue is left in place.
     /// Zero or a negative rate selects 49716 Hz. Rates above
-    /// 2147483647 - 49716 clamp to that value.
+    /// 2147483647 - 49716 clamp to that value. The next sample call does
+    /// not clock the chip, as after init.
     pub fn setSampleRate(self: *Opal, sample_rate_hz: i32) void {
         opalSetSampleRate(self, @intCast(sample_rate_hz));
     }
 
-    /// Write a register immediately, on the same sample as the call.
+    /// Write a register on the current chip sample. Writes made before the
+    /// chip has been clocked (see sample) share the first generated sample.
     pub fn writeReg(self: *Opal, reg: u16, value: u8) void {
         opalWriteReg(self, reg, value);
     }
@@ -212,7 +221,9 @@ pub const Opal = extern struct {
     /// Queue a register write. Queued writes land at least write_buf_delay
     /// chip samples apart, so a key-off followed by a key-on still restarts
     /// the envelope. The spacing is an emulator convention, much slower than
-    /// the chip's bus, so long bursts fall behind.
+    /// the chip's bus, so long bursts fall behind. When the queue already
+    /// holds write_buf_size - 1 writes, the oldest one is applied at once to
+    /// make room and the rest keep their spacing.
     pub fn writeRegBuffered(self: *Opal, reg: u16, value: u8) void {
         opalWriteRegBuffered(self, reg, value);
     }
@@ -224,12 +235,16 @@ pub const Opal = extern struct {
 
     /// Set the panning level for a channel: 0 left, 64 middle, 127 right.
     /// Values above 127 clamp to 127. channel is 0 to 17, or 0 to 8 with
-    /// bit 8 set for the second bank.
+    /// bit 8 set for the second bank. In a 4-op pair each channel pans its
+    /// own two operators.
     pub fn pan(self: *Opal, channel: u16, level: u8) void {
         opalPan(self, channel, level);
     }
 
-    /// Generate one stereo 16-bit PCM sample.
+    /// Generate one stereo 16-bit PCM sample. The first call after init or
+    /// setSampleRate does not clock the chip. Later calls interpolate
+    /// between the two latest chip samples, so the output trails the chip
+    /// by two samples, even at 49716 Hz.
     pub fn sample(self: *Opal) StereoSample {
         var out: StereoSample = undefined;
         opalSample(self, &out.left, &out.right);
